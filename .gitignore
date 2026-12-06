@@ -1,0 +1,25 @@
+# Build output
+build/
+out/
+cmake-build-*/
+
+# MSVC / IDE
+*.user
+*.suo
+*.pdb
+*.ilk
+*.obj
+*.idb
+*.exp
+*.ipdb
+*.iobj
+.vs/
+CMakeSettings.json
+
+# Kartographer's own artifacts
+*.log
+
+# The vendored bridge driver is committed on purpose (it is the kernel
+# primitive), so it is intentionally NOT ignored here. If you re-vendor the
+# binary locally rather than committing it, add this line back:
+# vendor/*.sys

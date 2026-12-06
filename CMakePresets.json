@@ -1,0 +1,57 @@
+{
+  "version": 3,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 21,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "release",
+      "displayName": "Kartographer Release x64",
+      "description": "MSVC Release configuration, x64, Windows SDK only",
+      "generator": "Visual Studio 17 2022",
+      "architecture": "x64",
+      "binaryDir": "${sourceDir}/build/release",
+      "cacheVariables": {
+        "CMAKE_CXX_STANDARD": "17",
+        "CMAKE_CXX_STANDARD_REQUIRED": "ON"
+      }
+    },
+    {
+      "name": "release-wdk",
+      "inherits": "release",
+      "displayName": "Kartographer Release x64 (WDK ABI check)",
+      "description": "Same as release, but compiles the WDK layout conformance check",
+      "cacheVariables": {
+        "KARTO_USE_WDK": "ON"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "release",
+      "configurePreset": "release",
+      "configuration": "Release"
+    },
+    {
+      "name": "release-wdk",
+      "configurePreset": "release-wdk",
+      "configuration": "Release"
+    }
+  ],
+  "testPresets": [
+    {
+      "name": "release",
+      "configurePreset": "release",
+      "configuration": "Release",
+      "output": {
+        "outputOnFailure": true
+      },
+      "environment": {
+        "KARTO_NO_ELEVATE": "1",
+        "KARTO_NO_PAUSE": "1"
+      }
+    }
+  ]
+}
