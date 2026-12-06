@@ -3,6 +3,9 @@ build/
 out/
 cmake-build-*/
 
+# Release artifacts (published to GitHub Releases instead of the repo tree)
+dist/
+
 # MSVC / IDE
 *.user
 *.suo
