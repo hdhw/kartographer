@@ -15,16 +15,32 @@
       "binaryDir": "${sourceDir}/build/release",
       "cacheVariables": {
         "CMAKE_CXX_STANDARD": "17",
-        "CMAKE_CXX_STANDARD_REQUIRED": "ON"
+        "CMAKE_CXX_STANDARD_REQUIRED": "ON",
+        "KARTO_BUILD_TESTS": "ON"
       }
     },
     {
-      "name": "release-wdk",
-      "inherits": "release",
-      "displayName": "Kartographer Release x64 (WDK ABI check)",
-      "description": "Same as release, but compiles the WDK layout conformance check",
+      "name": "debug",
+      "displayName": "Kartographer Debug x64",
+      "description": "MSVC Debug configuration with assertions, used by the test suite",
+      "generator": "Visual Studio 17 2022",
+      "architecture": "x64",
+      "binaryDir": "${sourceDir}/build/debug",
       "cacheVariables": {
-        "KARTO_USE_WDK": "ON"
+        "CMAKE_CXX_STANDARD": "17",
+        "CMAKE_CXX_STANDARD_REQUIRED": "ON",
+        "KARTO_BUILD_TESTS": "ON"
+      }
+    },
+    {
+      "name": "release-notests",
+      "displayName": "Kartographer Release x64 (binary only)",
+      "description": "Release build without the test executable",
+      "generator": "Visual Studio 17 2022",
+      "architecture": "x64",
+      "binaryDir": "${sourceDir}/build/release-notests",
+      "cacheVariables": {
+        "KARTO_BUILD_TESTS": "OFF"
       }
     }
   ],
@@ -35,8 +51,13 @@
       "configuration": "Release"
     },
     {
-      "name": "release-wdk",
-      "configurePreset": "release-wdk",
+      "name": "debug",
+      "configurePreset": "debug",
+      "configuration": "Debug"
+    },
+    {
+      "name": "release-notests",
+      "configurePreset": "release-notests",
       "configuration": "Release"
     }
   ],
@@ -47,10 +68,14 @@
       "configuration": "Release",
       "output": {
         "outputOnFailure": true
-      },
-      "environment": {
-        "KARTO_NO_ELEVATE": "1",
-        "KARTO_NO_PAUSE": "1"
+      }
+    },
+    {
+      "name": "debug",
+      "configurePreset": "debug",
+      "configuration": "Debug",
+      "output": {
+        "outputOnFailure": true
       }
     }
   ]

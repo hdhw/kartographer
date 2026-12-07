@@ -3,21 +3,21 @@
 //
 // Kartographer never links against the kernel and never includes WDK headers:
 // WDK km headers (ntddk.h and friends) cannot be compiled cleanly from a
-// user-mode translation unit at /W4, and the mapper only needs a handful of
-// well documented, stable kernel layouts. Those layouts are mirrored here,
-// field for field, with the WDK source of truth noted next to each one.
+// user-mode translation unit at /W4 without mass warning suppression, and the
+// mapper only needs a handful of well documented, stable kernel layouts. Those
+// layouts are mirrored here, field for field, with the WDK source of truth
+// noted next to each one.
 //
 // Everything in this namespace is *data only* - no function pointers into the
 // kernel are ever dereferenced from user mode.
 
+#include <cstdint>
 #include <windows.h>
 
-#include <cstdint>
-
-namespace karto::nt {
+namespace karto::compat {
 
 // WDK: ntdef.h / winternl.h
-using NTSTATUS = LONG;
+using NTSTATUS = long;
 
 // WDK: ntdef.h - _UNICODE_STRING
 struct UnicodeString {
@@ -80,4 +80,4 @@ struct SystemModules {
 };
 using PSystemModules = SystemModules*;
 
-} // namespace karto::nt
+} // namespace karto::compat

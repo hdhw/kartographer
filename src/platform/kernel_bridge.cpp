@@ -1,6 +1,8 @@
-#include "kernel.hpp"
+#include "platform/kernel_bridge.hpp"
 
-#include "log.hpp"
+#include "../compat/nt_types.hpp"
+#include "../diag/log.hpp"
+#include "../text.hpp"
 
 #include <windows.h>
 
@@ -9,33 +11,28 @@
 #include <string>
 #include <vector>
 
-namespace karto {
+namespace karto::platform {
 namespace {
 
 // SystemModuleInformation = 11
-constexpr unsigned long kSystemModuleInformation = 11;
+constexpr unsigned long kSystemModuleInformation = 11u;
 constexpr long kStatusSuccess = 0x00000000;
 constexpr long kStatusInfoLengthMismatch = static_cast<long>(0xC0000004);
 
 using NtQuerySystemInformationFn = long(NTAPI*)(unsigned long, void*, unsigned long, unsigned long*);
 
-std::string base_name_of(const char* full_path) {
-    if (full_path == nullptr) {
+std::string base_name_of(const unsigned char* full_path, std::uint16_t offset) {
+    if (offset >= 256u) {
         return std::string();
     }
-
-    const char* name = full_path;
-    for (const char* cursor = full_path; *cursor != '\0'; ++cursor) {
+    const char* path = reinterpret_cast<const char*>(full_path + offset);
+    const char* name = path;
+    for (const char* cursor = path; *cursor != '\0'; ++cursor) {
         if (*cursor == '\\' || *cursor == '/') {
             name = cursor + 1;
         }
     }
-
-    std::string result(name);
-    std::transform(result.begin(), result.end(), result.begin(), [](unsigned char character) {
-        return static_cast<char>((character >= 'A' && character <= 'Z') ? character + 32 : character);
-    });
-    return result;
+    return text::lower(std::string(name));
 }
 
 bool inside_buffer(const unsigned char* base, std::size_t limit, const void* pointer, std::size_t needed) {
@@ -45,7 +42,34 @@ bool inside_buffer(const unsigned char* base, std::size_t limit, const void* poi
 
 } // namespace
 
-KernelBridge::KernelBridge(Iqvw64eDriver& device)
+KernelBridge::CallStubGuard::CallStubGuard(BridgeDriver& device, std::uint64_t stub_address)
+    : device_(device), address_(stub_address) {
+    if (!device_.read(address_, original_, sizeof(original_))) {
+        diag::error(L"cannot read the original bytes of the call stub at 0x%016llX.",
+                    static_cast<unsigned long long>(address_));
+        return;
+    }
+
+    if (original_[0] == 0x48 && original_[1] == 0xB8 && original_[10] == 0xFF && original_[11] == 0xE0) {
+        diag::error(L"ntoskrnl!NtAddAtom already holds a call trampoline; another mapper appears to be running.");
+        return;
+    }
+
+    armed_ = true;
+}
+
+KernelBridge::CallStubGuard::~CallStubGuard() {
+    if (!armed_) {
+        return;
+    }
+    armed_ = false;
+    if (!device_.write_readonly(address_, original_, sizeof(original_))) {
+        diag::error(L"failed to restore the call stub at 0x%016llX; a reboot may be required.",
+                    static_cast<unsigned long long>(address_));
+    }
+}
+
+KernelBridge::KernelBridge(BridgeDriver& device)
     : device_(device) {
 }
 
@@ -62,16 +86,16 @@ bool KernelBridge::initialize(std::string& error) {
         }
     }
     if (ntoskrnl_ == 0 && !modules_.empty()) {
-        log_warn(L"ntoskrnl.exe was not found by name; falling back to the first loaded module.");
+        diag::warning(L"ntoskrnl.exe was not found by name; falling back to the first loaded module.");
         ntoskrnl_ = modules_.front().base;
     }
     if (ntoskrnl_ == 0) {
         error = "the ntoskrnl base address could not be determined";
-        log_err(L"%hs", error.c_str());
+        diag::error(L"%ls", text::to_wide(error).c_str());
         return false;
     }
 
-    log_step(L"ntoskrnl.exe is loaded at 0x%016llX.", static_cast<unsigned long long>(ntoskrnl_));
+    diag::info(L"ntoskrnl.exe is loaded at 0x%016llX.", static_cast<unsigned long long>(ntoskrnl_));
 
     const HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
     if (ntdll == nullptr) {
@@ -82,37 +106,42 @@ bool KernelBridge::initialize(std::string& error) {
     user_nt_add_atom_ = reinterpret_cast<void*>(GetProcAddress(ntdll, "NtAddAtom"));
     if (user_nt_add_atom_ == nullptr) {
         error = "ntdll!NtAddAtom could not be resolved";
+        diag::error(L"%ls", text::to_wide(error).c_str());
         return false;
     }
 
     kernel_nt_add_atom_ = export_address(ntoskrnl_, "NtAddAtom");
     if (kernel_nt_add_atom_ == 0) {
         error = "ntoskrnl!NtAddAtom could not be resolved";
+        diag::error(L"%ls", text::to_wide(error).c_str());
         return false;
     }
 
-    log_ok(L"Kernel call primitive installed on ntoskrnl!NtAddAtom 0x%016llX.",
-           static_cast<unsigned long long>(kernel_nt_add_atom_));
+    diag::success(L"kernel call primitive installed on ntoskrnl!NtAddAtom 0x%016llX.",
+                  static_cast<unsigned long long>(kernel_nt_add_atom_));
     return true;
 }
 
-std::uint64_t KernelBridge::ntoskrnl_base() const {
-    return ntoskrnl_;
-}
-
-const std::vector<KernelModuleInfo>& KernelBridge::modules() const {
-    return modules_;
+std::uint64_t KernelBridge::module_base(const std::string& name) const {
+    const std::string lowered = text::lower(name);
+    for (const KernelModuleInfo& module : modules_) {
+        if (module.name == lowered) {
+            return module.base;
+        }
+    }
+    return 0;
 }
 
 bool KernelBridge::enumerate_modules() {
     const HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
     if (ntdll == nullptr) {
+        diag::error(L"ntdll.dll is not loaded in this process.");
         return false;
     }
 
     const auto query = reinterpret_cast<NtQuerySystemInformationFn>(GetProcAddress(ntdll, "NtQuerySystemInformation"));
     if (query == nullptr) {
-        log_err(L"ntdll!NtQuerySystemInformation could not be resolved.");
+        diag::error(L"ntdll!NtQuerySystemInformation could not be resolved.");
         return false;
     }
 
@@ -120,10 +149,8 @@ bool KernelBridge::enumerate_modules() {
     long status = kStatusInfoLengthMismatch;
     for (int attempt = 0; attempt < 6; ++attempt) {
         unsigned long needed = 0;
-        status = query(kSystemModuleInformation,
-                       buffer.empty() ? nullptr : buffer.data(),
-                       static_cast<unsigned long>(buffer.size()),
-                       &needed);
+        status = query(kSystemModuleInformation, buffer.empty() ? nullptr : buffer.data(),
+                       static_cast<unsigned long>(buffer.size()), &needed);
         if (status == kStatusSuccess) {
             break;
         }
@@ -134,25 +161,23 @@ bool KernelBridge::enumerate_modules() {
     }
 
     if (status != kStatusSuccess) {
-        log_err(L"NtQuerySystemInformation(SystemModuleInformation) returned 0x%08lX.", status);
+        diag::error(L"NtQuerySystemInformation(SystemModuleInformation) failed: %ls",
+                    diag::describe_ntstatus(status).c_str());
         return false;
     }
 
-    const nt::SystemModules* modules = reinterpret_cast<const nt::SystemModules*>(buffer.data());
-    const std::size_t capacity = buffer.size() / sizeof(nt::SystemModuleInformation);
+    const auto* modules = reinterpret_cast<const compat::SystemModules*>(buffer.data());
+    const std::size_t capacity = buffer.size() / sizeof(compat::SystemModuleInformation);
     const std::size_t count = std::min<std::size_t>(modules->NumberOfModules, capacity);
 
     for (std::size_t index = 0; index < count; ++index) {
-        const nt::SystemModuleInformation& module = modules->Modules[index];
+        const compat::SystemModuleInformation& module = modules->Modules[index];
         if (module.ImageBase == nullptr) {
-            continue;
-        }
-        if (module.OffsetToFileName >= sizeof(module.FullPathName)) {
             continue;
         }
 
         KernelModuleInfo info;
-        info.name = base_name_of(reinterpret_cast<const char*>(&module.FullPathName[module.OffsetToFileName]));
+        info.name = base_name_of(module.FullPathName, module.OffsetToFileName);
         if (info.name.empty()) {
             continue;
         }
@@ -162,37 +187,35 @@ bool KernelBridge::enumerate_modules() {
     }
 
     if (modules_.empty()) {
-        log_err(L"SystemModuleInformation reported no kernel modules.");
+        diag::error(L"SystemModuleInformation reported no kernel modules.");
         return false;
     }
 
-    log_step(L"Enumerated %Iu loaded kernel modules.", modules_.size());
+    diag::info(L"enumerated %Iu loaded kernel modules.", modules_.size());
     return true;
 }
 
-bool KernelBridge::read_module_headers(std::uint64_t module_base,
-                                       IMAGE_DOS_HEADER& dos,
-                                       IMAGE_NT_HEADERS64& nt,
+bool KernelBridge::read_module_headers(std::uint64_t module_base, IMAGE_DOS_HEADER& dos, IMAGE_NT_HEADERS64& nt,
                                        IMAGE_DATA_DIRECTORY& export_directory) {
     if (module_base == 0) {
         return false;
     }
 
     if (!device_.read(module_base, &dos, sizeof(dos)) || dos.e_magic != IMAGE_DOS_SIGNATURE) {
-        log_err(L"Reading the DOS header at 0x%016llX failed.", static_cast<unsigned long long>(module_base));
+        diag::error(L"reading the DOS header at 0x%016llX failed.", static_cast<unsigned long long>(module_base));
         return false;
     }
 
     const std::uint64_t nt_address = module_base + static_cast<std::uint64_t>(dos.e_lfanew);
     if (!device_.read(nt_address, &nt, sizeof(nt)) || nt.Signature != IMAGE_NT_SIGNATURE) {
-        log_err(L"Reading the NT headers at 0x%016llX failed.", static_cast<unsigned long long>(nt_address));
+        diag::error(L"reading the NT headers at 0x%016llX failed.", static_cast<unsigned long long>(nt_address));
         return false;
     }
 
     export_directory = nt.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
     if (export_directory.VirtualAddress == 0 || export_directory.Size == 0) {
-        log_err(L"The kernel module at 0x%016llX has no export directory.",
-                static_cast<unsigned long long>(module_base));
+        diag::error(L"the kernel module at 0x%016llX has no export directory.",
+                    static_cast<unsigned long long>(module_base));
         return false;
     }
     return true;
@@ -210,8 +233,8 @@ bool KernelBridge::load_export_directory(std::uint64_t module_base, ExportDirect
     // margin past the directory itself rather than exactly directory.Size.
     view.bytes.assign(static_cast<std::size_t>(directory.Size) + 0x10000u, 0);
     if (!device_.read(module_base + directory.VirtualAddress, view.bytes.data(), view.bytes.size())) {
-        log_err(L"Reading the export directory of the module at 0x%016llX failed.",
-                static_cast<unsigned long long>(module_base));
+        diag::error(L"reading the export directory of the module at 0x%016llX failed.",
+                    static_cast<unsigned long long>(module_base));
         return false;
     }
 
@@ -224,8 +247,7 @@ bool KernelBridge::load_export_directory(std::uint64_t module_base, ExportDirect
 }
 
 bool KernelBridge::is_forwarder(const ExportDirectoryView& view, std::uint64_t module_base, std::uint64_t address) {
-    return address >= module_base + view.export_rva &&
-           address < module_base + view.export_rva + view.export_size;
+    return address >= module_base + view.export_rva && address < module_base + view.export_rva + view.export_size;
 }
 
 std::uint64_t KernelBridge::export_address(std::uint64_t module_base, const char* function_name) {
@@ -254,8 +276,8 @@ std::uint64_t KernelBridge::export_address(std::uint64_t module_base, const char
     if (!inside_buffer(base, limit, names, sizeof(unsigned int) * static_cast<std::size_t>(name_count)) ||
         !inside_buffer(base, limit, ordinals, sizeof(unsigned short) * static_cast<std::size_t>(name_count)) ||
         !inside_buffer(base, limit, functions, sizeof(unsigned int) * static_cast<std::size_t>(function_count))) {
-        log_err(L"The export tables of the module at 0x%016llX are outside the read window.",
-                static_cast<unsigned long long>(module_base));
+        diag::error(L"the export tables of the module at 0x%016llX are outside the read window.",
+                    static_cast<unsigned long long>(module_base));
         return 0;
     }
 
@@ -290,7 +312,7 @@ std::uint64_t KernelBridge::export_address(std::uint64_t module_base, const char
 
         const std::uint64_t address = module_base + function_offset;
         if (is_forwarder(view, module_base, address)) {
-            log_warn(L"%hs is forwarded by the kernel; export forwarding is not supported.", function_name);
+            diag::warning(L"%hs is forwarded by the kernel; export forwarding is not supported.", function_name);
             return 0;
         }
         return address;
@@ -333,12 +355,13 @@ std::uint64_t KernelBridge::export_address_by_ordinal(std::uint64_t module_base,
     if (function_offset == 0) {
         return 0;
     }
+
     const std::uint64_t address = module_base + function_offset;
     if (is_forwarder(view, module_base, address)) {
-        log_warn(L"Ordinal %u is forwarded by the kernel; export forwarding is not supported.", ordinal);
+        diag::warning(L"ordinal %u is forwarded by the kernel; export forwarding is not supported.", ordinal);
         return 0;
     }
     return address;
 }
 
-} // namespace karto
+} // namespace karto::platform
